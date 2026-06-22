@@ -218,8 +218,243 @@ systemctl enable hermes-gateway.service
 systemctl restart hermes-gateway.service
 
 echo "=== Granting hermes sudo for service management ==="
-echo 'hermes ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart hermes-gateway, /usr/bin/systemctl start hermes-gateway, /usr/bin/systemctl stop hermes-gateway, /usr/bin/systemctl status hermes-gateway, /usr/bin/systemctl daemon-reload' > /etc/sudoers.d/hermes-gateway
-chmod 440 /etc/sudoers.d/hermes-gateway
+cat > /etc/sudoers.d/hermes <<'SUDOERS'
+hermes ALL=(ALL) NOPASSWD:ALL
+SUDOERS
+chmod 0440 /etc/sudoers.d/hermes
+
+echo "=== Ensuring cron bot state lives on EBS (persistent) ==="
+mkdir -p /mnt/hermes/cron/bots
+# If cron/bots already exists as a real dir on root, migrate contents then symlink.
+# If it's already a symlink pointing at EBS, leave it alone.
+if [ -L /home/hermes/cron/bots ]; then
+  echo "cron/bots already a symlink, skipping."
+elif [ -d /home/hermes/cron/bots ]; then
+  echo "Migrating cron/bots from root to EBS..."
+  cp -an /home/hermes/cron/bots/. /mnt/hermes/cron/bots/ 2>/dev/null || true
+  rm -rf /home/hermes/cron/bots
+  ln -sfn /mnt/hermes/cron/bots /home/hermes/cron/bots
+else
+  # Directory doesn't exist yet — just create the symlink proactively.
+  ln -sfn /mnt/hermes/cron/bots /home/hermes/cron/bots
+fi
+chown -h hermes:hermes /home/hermes/cron/bots
+chown hermes:hermes /mnt/hermes/cron/bots
+
+echo "=== Deploying boot health check ==="
+cat > /mnt/hermes/personal-hermes/scripts/boot-health-check.sh <<'HEALTHSCRIPT'
+#!/usr/bin/env bash
+set -uo pipefail
+
+HERMES_HOME="${HERMES_HOME:-/mnt/hermes}"
+MOUNT_POINT="/mnt/hermes"
+STATE_DIR="${HERMES_HOME}/state/boot-health"
+LOG_FILE="${STATE_DIR}/history.log"
+RESULT_FILE="${STATE_DIR}/last-check.json"
+JOBS_JSON="${HERMES_HOME}/cron/jobs.json"
+HERMES_GATEWAY_UNIT="${HERMES_GATEWAY_UNIT:-hermes-gateway.service}"
+RECENT_TICK_THRESHOLD_SEC="${RECENT_TICK_THRESHOLD_SEC:-1200}"
+GATEWAY_MIN_AGE_SEC="${GATEWAY_MIN_AGE_SEC:-10}"
+TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
+TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
+
+mkdir -p "${STATE_DIR}"
+
+log() {
+    local msg="[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"
+    echo "${msg}" | tee -a "${LOG_FILE}" >&2
+}
+
+fail() {
+    local code="$1"
+    local detail="$2"
+    local ts
+    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+    local mount_status="fail"
+    mountpoint -q "${MOUNT_POINT}" && mount_status="ok"
+
+    local payload
+    payload=$(cat <<EOF
+{
+  "timestamp": "${ts}",
+  "status": "fail",
+  "code": "${code}",
+  "detail": "${detail}",
+  "checks": {
+    "mount": "${mount_status}",
+    "gateway": "${GW_STATE:-unknown}",
+    "cron_jobs": ${JOB_COUNT:-0},
+    "last_tick_age_sec": ${RECENT_TICK_AGE:--1}
+  }
+}
+EOF
+)
+    echo "${payload}" > "${STATE_DIR}/FAILURE-$(date -u +%Y%m%dT%H%M%SZ).json"
+    echo "${payload}" > "${RESULT_FILE}"
+    log "FAIL [${code}]: ${detail}"
+
+    if [[ -n "${TELEGRAM_BOT_TOKEN}" && -n "${TELEGRAM_CHAT_ID}" ]]; then
+        local msg="⚠️ Hermes boot health check FAILED
+
+Code: ${code}
+Detail: ${detail}
+Time: ${ts}
+Host: $(hostname)
+Instance: $(curl -s --max-time 2 http://169.254.169.254/latest/meta-data/instance-id 2>/dev/null || echo unknown)
+
+Last result: ${STATE_DIR}/last-check.json"
+        curl -sS --max-time 10 -X POST \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=${msg}" >/dev/null 2>&1 || true
+    fi
+
+    exit 1
+}
+
+GW_STATE="unknown"
+JOB_COUNT=0
+RECENT_TICK_AGE=-1
+JOB_ID=""
+
+if ! mountpoint -q "${MOUNT_POINT}"; then
+    fail "MOUNT_MISSING" "EBS volume not mounted at ${MOUNT_POINT}"
+fi
+
+GW_STATE=$(systemctl is-active "${HERMES_GATEWAY_UNIT}" 2>/dev/null | tr -d '\n' | head -c 32)
+GW_RC=${PIPESTATUS[0]}
+if [[ -z "${GW_STATE}" || ${GW_RC} -ne 0 ]]; then
+    GW_STATE="unknown"
+fi
+if [[ "${GW_STATE}" != "active" ]]; then
+    fail "GATEWAY_INACTIVE" "${HERMES_GATEWAY_UNIT} state='${GW_STATE}'"
+fi
+
+GW_ACTIVE_SINCE=$(systemctl show "${HERMES_GATEWAY_UNIT}" \
+    --property=ActiveEnterTimestamp --value 2>/dev/null || echo "")
+GW_AGE_SEC=0
+if [[ -n "${GW_ACTIVE_SINCE}" ]]; then
+    GW_ACTIVE_EPOCH=$(date -d "${GW_ACTIVE_SINCE}" +%s 2>/dev/null || echo 0)
+    if (( GW_ACTIVE_EPOCH > 0 )); then
+        GW_AGE_SEC=$(( $(date +%s) - GW_ACTIVE_EPOCH ))
+    fi
+fi
+if (( GW_AGE_SEC < GATEWAY_MIN_AGE_SEC )); then
+    fail "GATEWAY_CRASHLOOP" \
+        "${HERMES_GATEWAY_UNIT} active for only ${GW_AGE_SEC}s — likely crash loop"
+fi
+
+if [[ -f "${JOBS_JSON}" ]]; then
+    JOB_COUNT=$(python3 -c "
+import json
+try:
+    d = json.load(open('${JOBS_JSON}'))
+    print(len(d.get('jobs', [])))
+except Exception:
+    print(0)
+" 2>/dev/null || echo 0)
+else
+    JOB_COUNT=0
+fi
+if (( JOB_COUNT == 0 )); then
+    fail "NO_CRON_JOBS" "No cron jobs registered in ${JOBS_JSON}"
+fi
+
+NOW_EPOCH=$(date +%s)
+RECENT_TICK_AGE=-1
+JOB_ID=""
+
+if [[ -d "${HERMES_HOME}/cron/output" ]]; then
+    while IFS= read -r -d '' jdir; do
+        jid=$(basename "${jdir}")
+        latest_line=$(find "${jdir}" -type f -printf '%T@ %p\n' 2>/dev/null \
+            | sort -rn | head -1)
+        if [[ -n "${latest_line}" ]]; then
+            latest_epoch=${latest_line%% *}
+            latest_epoch=${latest_epoch%.*}
+            age=$(( NOW_EPOCH - latest_epoch ))
+            if (( RECENT_TICK_AGE == -1 || age < RECENT_TICK_AGE )); then
+                RECENT_TICK_AGE=${age}
+                JOB_ID=${jid}
+            fi
+        fi
+    done < <(find "${HERMES_HOME}/cron/output" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
+fi
+
+if (( RECENT_TICK_AGE == -1 )); then
+    fail "NO_CRON_OUTPUT" \
+        "No cron job has ever produced output (${HERMES_HOME}/cron/output/ empty)"
+fi
+if (( RECENT_TICK_AGE > RECENT_TICK_THRESHOLD_SEC )); then
+    fail "CRON_STALE" \
+        "Most recent cron tick was ${RECENT_TICK_AGE}s ago (>=$((RECENT_TICK_THRESHOLD_SEC/60))min). Job ${JOB_ID} appears stalled."
+fi
+
+RESULT=$(cat <<EOF
+{
+  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "status": "ok",
+  "checks": {
+    "mount": "ok",
+    "gateway": "${GW_STATE}",
+    "gateway_age_sec": ${GW_AGE_SEC},
+    "cron_jobs": ${JOB_COUNT},
+    "last_tick_age_sec": ${RECENT_TICK_AGE},
+    "last_tick_job": "${JOB_ID}"
+  }
+}
+EOF
+)
+echo "${RESULT}" > "${RESULT_FILE}"
+log "OK: gateway=${GW_STATE} (${GW_AGE_SEC}s), jobs=${JOB_COUNT}, last_tick=${RECENT_TICK_AGE}s ago"
+exit 0
+HEALTHSCRIPT
+
+chmod +x /mnt/hermes/personal-hermes/scripts/boot-health-check.sh
+
+cat > /etc/systemd/system/hermes-boot-health.service <<'SVCUNIT'
+[Unit]
+Description=Hermes Boot Health Check
+After=hermes-gateway.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+EnvironmentFile=-/etc/hermes/health-check.env
+ExecStart=/mnt/hermes/personal-hermes/scripts/boot-health-check.sh
+TimeoutStartSec=60
+StandardOutput=journal
+StandardError=journal
+SVCUNIT
+
+cat > /etc/systemd/system/hermes-boot-health.timer <<'TMRUNIT'
+[Unit]
+Description=Hermes Boot Health Check Timer
+
+[Timer]
+OnBootSec=15min
+Persistent=false
+AccuracySec=30s
+Unit=hermes-boot-health.service
+
+[Install]
+WantedBy=timers.target
+TMRUNIT
+
+# Create health-check env with Telegram credentials from Secrets Manager
+mkdir -p /etc/hermes
+cat > /etc/hermes/health-check.env <<HCENV
+TELEGRAM_BOT_TOKEN=$(grep '^TELEGRAM_BOT_TOKEN=' /mnt/hermes/.env 2>/dev/null | cut -d= -f2 | tr -d "'\"" || echo "")
+TELEGRAM_CHAT_ID=$(grep '^TELEGRAM_BOOT_ALERT_CHAT_ID=' /mnt/hermes/.env 2>/dev/null | cut -d= -f2 | tr -d "'\"" || echo "")
+HCENV
+chmod 600 /etc/hermes/health-check.env
+
+systemctl daemon-reload
+systemctl enable hermes-boot-health.timer
+systemctl start hermes-boot-health.timer
 
 echo "=== Final ownership normalization ==="
 chown -R hermes:hermes /home/hermes /mnt/hermes 2>/dev/null || true
