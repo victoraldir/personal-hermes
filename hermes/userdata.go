@@ -261,7 +261,7 @@ TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
 mkdir -p "${STATE_DIR}"
 
 log() {
-    local msg="[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"
+    local msg="[$(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ)] $*"
     echo "${msg}" | tee -a "${LOG_FILE}" >&2
 }
 
@@ -269,7 +269,7 @@ fail() {
     local code="$1"
     local detail="$2"
     local ts
-    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    ts=$(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ)
 
     local mount_status="fail"
     mountpoint -q "${MOUNT_POINT}" && mount_status="ok"
@@ -290,7 +290,7 @@ fail() {
 }
 EOF
 )
-    echo "${payload}" > "${STATE_DIR}/FAILURE-$(date -u +%Y%m%dT%H%M%SZ).json"
+    echo "${payload}" > "${STATE_DIR}/FAILURE-$(date -u +%%Y%%m%%dT%%H%%M%%SZ).json"
     echo "${payload}" > "${RESULT_FILE}"
     log "FAIL [${code}]: ${detail}"
 
@@ -335,9 +335,9 @@ GW_ACTIVE_SINCE=$(systemctl show "${HERMES_GATEWAY_UNIT}" \
     --property=ActiveEnterTimestamp --value 2>/dev/null || echo "")
 GW_AGE_SEC=0
 if [[ -n "${GW_ACTIVE_SINCE}" ]]; then
-    GW_ACTIVE_EPOCH=$(date -d "${GW_ACTIVE_SINCE}" +%s 2>/dev/null || echo 0)
+    GW_ACTIVE_EPOCH=$(date -d "${GW_ACTIVE_SINCE}" +%%s 2>/dev/null || echo 0)
     if (( GW_ACTIVE_EPOCH > 0 )); then
-        GW_AGE_SEC=$(( $(date +%s) - GW_ACTIVE_EPOCH ))
+        GW_AGE_SEC=$(( $(date +%%s) - GW_ACTIVE_EPOCH ))
     fi
 fi
 if (( GW_AGE_SEC < GATEWAY_MIN_AGE_SEC )); then
@@ -361,14 +361,14 @@ if (( JOB_COUNT == 0 )); then
     fail "NO_CRON_JOBS" "No cron jobs registered in ${JOBS_JSON}"
 fi
 
-NOW_EPOCH=$(date +%s)
+NOW_EPOCH=$(date +%%s)
 RECENT_TICK_AGE=-1
 JOB_ID=""
 
 if [[ -d "${HERMES_HOME}/cron/output" ]]; then
     while IFS= read -r -d '' jdir; do
         jid=$(basename "${jdir}")
-        latest_line=$(find "${jdir}" -type f -printf '%T@ %p\n' 2>/dev/null \
+        latest_line=$(find "${jdir}" -type f -printf '%%T@ %%p\n' 2>/dev/null \
             | sort -rn | head -1)
         if [[ -n "${latest_line}" ]]; then
             latest_epoch=${latest_line%% *}
@@ -393,7 +393,7 @@ fi
 
 RESULT=$(cat <<EOF
 {
-  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "timestamp": "$(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ)",
   "status": "ok",
   "checks": {
     "mount": "ok",
