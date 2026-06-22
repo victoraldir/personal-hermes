@@ -371,8 +371,8 @@ if [[ -d "${HERMES_HOME}/cron/output" ]]; then
         latest_line=$(find "${jdir}" -type f -printf '%%T@ %%p\n' 2>/dev/null \
             | sort -rn | head -1)
         if [[ -n "${latest_line}" ]]; then
-            latest_epoch=${latest_line%% *}
-            latest_epoch=${latest_epoch%.*}
+            latest_epoch=${latest_line%%%% *}
+            latest_epoch=${latest_epoch%%.*}
             age=$(( NOW_EPOCH - latest_epoch ))
             if (( RECENT_TICK_AGE == -1 || age < RECENT_TICK_AGE )); then
                 RECENT_TICK_AGE=${age}
