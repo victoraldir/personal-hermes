@@ -49,6 +49,12 @@ func TestBuildUserDataScript(t *testing.T) {
 		{"enables docker service", "systemctl enable --now docker"},
 		{"adds hermes to docker group", "usermod -aG docker hermes"},
 		{"restarts ssm agent after dnf upgrade", "systemctl restart amazon-ssm-agent.service"},
+		{"sudoers grants NOPASSWD:ALL", "NOPASSWD:ALL"},
+		{"symlinks cron/bots to EBS", "ln -sfn /mnt/hermes/cron/bots /home/hermes/cron/bots"},
+		{"deploys boot health check script", "boot-health-check.sh"},
+		{"installs boot health timer", "hermes-boot-health.timer"},
+		{"enables boot health timer", "systemctl enable hermes-boot-health.timer"},
+		{"creates health-check.env for telegram alerts", "health-check.env"},
 	}
 
 	for _, c := range checks {
